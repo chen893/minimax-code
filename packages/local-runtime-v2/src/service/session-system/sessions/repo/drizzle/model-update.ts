@@ -7,7 +7,12 @@ import {
   serializeSessionAgentDefinition,
   type FrozenAgentExecutionDefinition,
 } from '../agent-binding.js';
-import type { SessionModelSnapshot, SessionRecord, SessionUpdateFields } from '../contract.js';
+import {
+  SessionModelConflictError,
+  type SessionModelSnapshot,
+  type SessionRecord,
+  type SessionUpdateFields,
+} from '../contract.js';
 
 const MODEL_FIELDS = {
   effectiveModelVariant: 'variant',
@@ -126,10 +131,12 @@ export function assertSessionModelSnapshot(
   if (!expected) return;
   const fields = ['effectiveModel', ...Object.keys(MODEL_FIELDS)];
   if (Object.hasOwn(expected, 'bunnyModelPlan')) fields.push('bunnyModelPlan');
+  if (Object.hasOwn(expected, 'sessionType')) fields.push('sessionType');
+  if (Object.hasOwn(expected, 'archived')) fields.push('archived');
   for (const field of fields) {
     const key = field as keyof SessionModelSnapshot;
     if (!isDeepStrictEqual(current[key] ?? null, expected[key] ?? null)) {
-      throw new Error('Session model changed during repair. Retry with the current selection.');
+      throw new SessionModelConflictError();
     }
   }
 }

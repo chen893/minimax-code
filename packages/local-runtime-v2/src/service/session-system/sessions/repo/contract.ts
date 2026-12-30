@@ -584,6 +584,13 @@ export class SessionTitleConflictError extends Error {
   }
 }
 
+export class SessionModelConflictError extends Error {
+  constructor() {
+    super('Session model changed during repair. Retry with the current selection.');
+    this.name = 'SessionModelConflictError';
+  }
+}
+
 /** All model-owned fields observed by a conditional model repair. */
 export type SessionModelSnapshot = Pick<
   SessionRecord,
@@ -592,4 +599,8 @@ export type SessionModelSnapshot = Pick<
   | 'effectiveModelThinking'
   | 'effectiveModelContextWindow'
   | 'effectiveModelMaxOutputTokens'
-> & { readonly bunnyModelPlan?: SessionRecord['bunnyModelPlan'] | null };
+> & {
+  readonly bunnyModelPlan?: SessionRecord['bunnyModelPlan'] | null;
+  readonly sessionType?: SessionRecord['sessionType'];
+  readonly archived?: boolean;
+};

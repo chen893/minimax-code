@@ -855,6 +855,7 @@ export type TuiRuntime = TuiSessionPort &
   Partial<TuiWorkspaceFilePort> &
   Partial<TuiPluginHookSessionPort> &
   Partial<TuiBunnyPort> &
+  Partial<TuiBunnyModelPort> &
   Partial<TuiDispatchedTaskCapability>;
 
 export type TuiBunnyAssignmentState =
@@ -918,6 +919,74 @@ export interface TuiBunnyPort {
   listBunnySpaces(): Promise<readonly TuiBunnySpace[]>;
   listBunnyOpenAssignments(limit: number): Promise<readonly TuiBunnyAssignment[]>;
   listBunnyArtifacts(query?: TuiBunnyArtifactQuery): Promise<TuiBunnyArtifactPage>;
+}
+
+export type TuiBunnyModelUnavailableReason =
+  | 'MODEL_NOT_AVAILABLE_FOR_ROUTE'
+  | 'DEFAULT_MODEL_NOT_AVAILABLE_FOR_ROUTE'
+  | 'config_unavailable'
+  | 'invalid_model_ref'
+  | 'missing_model'
+  | 'unsupported_tool_call'
+  | 'unsupported_effort'
+  | 'unsupported_context_window';
+
+export interface TuiBunnyModelRef {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+  readonly effort?: string;
+  readonly contextLimit?: number;
+}
+
+export interface TuiBunnyModelPreset {
+  readonly id: string;
+  readonly labels: Record<string, string>;
+  readonly coordinator: TuiBunnyModelRef;
+  readonly task: TuiBunnyModelRef;
+  readonly available: boolean;
+  readonly unavailableReason?: TuiBunnyModelUnavailableReason;
+  readonly unavailableTargets?: {
+    readonly coordinator?: TuiBunnyModelUnavailableReason;
+    readonly task?: TuiBunnyModelUnavailableReason;
+  };
+}
+
+export interface TuiBunnyEffectiveCoordinatorModel extends TuiBunnyModelRef {
+  readonly source: 'preset' | 'session' | 'remote_default' | 'runtime_default';
+  readonly replacedFrom?: string;
+}
+
+export interface TuiBunnyEffectiveTaskModel extends TuiBunnyModelRef {
+  readonly source:
+    | 'preset'
+    | 'session_plan'
+    | 'saved_setting'
+    | 'remote_default'
+    | 'runtime_default';
+  readonly replacedFrom?: string;
+}
+
+export interface TuiBunnyModelAdvisory {
+  readonly code: 'inverted_coordinator_task_models';
+  readonly coordinatorModel: string;
+  readonly taskModel: string;
+  readonly recommendedPresetId?: string;
+}
+
+export interface TuiBunnyModelState {
+  readonly mainSessionId: string;
+  readonly modelPresets: readonly TuiBunnyModelPreset[];
+  readonly modelPresetId?: string;
+  readonly taskModel?: TuiBunnyModelRef;
+  readonly effectiveCoordinatorModel?: TuiBunnyEffectiveCoordinatorModel;
+  readonly effectiveTaskModel?: TuiBunnyEffectiveTaskModel;
+  readonly modelAdvisory?: TuiBunnyModelAdvisory;
+}
+
+export interface TuiBunnyModelPort {
+  getBunnyModelState(): Promise<TuiBunnyModelState | undefined>;
+  setBunnyModelPreset(sessionId: string, presetId: string): Promise<TuiBunnyModelState>;
 }
 
 export type TuiPermissionDecision = 'allowOnce' | 'allowAlways' | 'deny';

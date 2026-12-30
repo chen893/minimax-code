@@ -93,6 +93,13 @@ import type {
   CliArtifactQuery,
   CliBunnyAssignment,
   CliBunnyAssignmentPort,
+  CliBunnyModelAdvisory,
+  CliBunnyModelPreset,
+  CliBunnyModelRef,
+  CliBunnyModelState,
+  CliBunnyModelUnavailableReason,
+  CliBunnyEffectiveCoordinatorModel,
+  CliBunnyEffectiveTaskModel,
   CliBunnySpace,
   CliDispatchedTaskSession,
   CliSessionSystemPort,
@@ -101,6 +108,13 @@ export type {
   CliArtifactPage,
   CliArtifactQuery,
   CliBunnyAssignment,
+  CliBunnyEffectiveCoordinatorModel,
+  CliBunnyEffectiveTaskModel,
+  CliBunnyModelAdvisory,
+  CliBunnyModelPreset,
+  CliBunnyModelRef,
+  CliBunnyModelState,
+  CliBunnyModelUnavailableReason,
   CliBunnySpace,
   CliDispatchedTaskSession,
 } from "./cli-contract.js";
@@ -126,8 +140,23 @@ export interface CliBunnyViewState {
   readonly reportedAtMs: number;
 }
 
+interface CliBunnyModelSnapshotSource {
+  readonly mainSessionId: string;
+  readonly modelPresets?: readonly CliBunnyModelPreset[];
+  readonly modelPresetId?: string;
+  readonly taskModel?: CliBunnyModelRef;
+  readonly effectiveCoordinatorModel?: CliBunnyEffectiveCoordinatorModel;
+  readonly effectiveTaskModel?: CliBunnyEffectiveTaskModel;
+  readonly modelAdvisory?: CliBunnyModelAdvisory;
+}
+
 interface CliBunnyPort {
   ensure(): Promise<{ bunny: { agentName: string; mainSessionId: string } }>;
+  readModelState?(): Promise<CliBunnyModelSnapshotSource | undefined>;
+  setModelPreset?(
+    sessionId: string,
+    presetId: string,
+  ): Promise<{ bunny: CliBunnyModelSnapshotSource }>;
   viewState(): CliBunnyViewState | undefined;
   reportViewState(input: Omit<CliBunnyViewState, "reportedAtMs">): void;
 }
@@ -1000,6 +1029,24 @@ export class CliService {
     return { agentName: bunny.agentName, mainSessionId: bunny.mainSessionId };
   }
 
+  /** Read-only Bunny model projection for the active root without running ensure or writes. */
+  async getBunnyModelState(): Promise<CliBunnyModelState | undefined> {
+    const read = this.requireBunny().readModelState;
+    if (!read) return undefined;
+    const snapshot = await read.call(this.requireBunny());
+    return snapshot ? projectCliBunnyModelState(snapshot) : undefined;
+  }
+
+  /** Applies a Bunny model preset directly to the active Bunny root session. */
+  async setBunnyModelPreset(sessionId: string, presetId: string): Promise<CliBunnyModelState> {
+    const bunny = this.requireBunny();
+    if (!bunny.setModelPreset) {
+      throw new Error("Runtime does not expose Bunny model preset switching.");
+    }
+    const result = await bunny.setModelPreset(sessionId, presetId);
+    return projectCliBunnyModelState(result.bunny);
+  }
+
   getBunnyViewState(): CliBunnyViewState | undefined {
     return this.requireBunny().viewState();
   }
@@ -1110,6 +1157,22 @@ export class CliService {
       throw new Error(`Runtime does not expose ${label} Application.`);
     return capability as NonNullable<LocalRuntimeApplication[Key]>;
   }
+}
+
+function projectCliBunnyModelState(
+  source: CliBunnyModelSnapshotSource,
+): CliBunnyModelState {
+  return {
+    mainSessionId: source.mainSessionId,
+    modelPresets: source.modelPresets ? [...source.modelPresets] : [],
+    ...(source.modelPresetId ? { modelPresetId: source.modelPresetId } : {}),
+    ...(source.taskModel ? { taskModel: source.taskModel } : {}),
+    ...(source.effectiveCoordinatorModel
+      ? { effectiveCoordinatorModel: source.effectiveCoordinatorModel }
+      : {}),
+    ...(source.effectiveTaskModel ? { effectiveTaskModel: source.effectiveTaskModel } : {}),
+    ...(source.modelAdvisory ? { modelAdvisory: source.modelAdvisory } : {}),
+  };
 }
 
 function toPermissionDecision(

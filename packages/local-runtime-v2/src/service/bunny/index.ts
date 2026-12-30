@@ -24,11 +24,22 @@ export { bunnyReadStateResetOwner } from './read-state/read-state-reset.js';
 export type { BunnyMessageReaction } from './reactions/reaction-values.js';
 export { projectBunnyGreetingOrigin } from './orchestration/greeting-origin.js';
 export type {
-  BunnyWorkline,
+  BunnyCoordinatorModelSource,
+  BunnyEffectiveCoordinatorModel,
+  BunnyEffectiveTaskModel,
+  BunnyModelAdvisory,
+  BunnyModelPlanView,
+  BunnyModelPreset,
+  BunnyModelPresetUnavailableTargets,
+  BunnyModelStateSnapshot,
+  BunnyModelUnavailableReason,
   BunnyOptions,
   BunnyPermissionMode,
+  BunnyState,
   BunnyTaskModel,
+  BunnyTaskModelSource,
   BunnyViewState,
+  BunnyWorkline,
 } from './contracts.js';
 export { BunnyService } from './orchestration/bunny.service.js';
 export { bindBunnyMemoryTriggers } from './memory/triggers.js';

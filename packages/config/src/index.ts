@@ -409,6 +409,7 @@ export type {
   BunnyPolicyWarn,
   BunnyPromptSwitches,
   BunnyRemoteModelDefault,
+  BunnyRemoteModelPreset,
   BunnyRemotePolicy,
   BunnyResolutionContext,
 } from './bunny-config.js';

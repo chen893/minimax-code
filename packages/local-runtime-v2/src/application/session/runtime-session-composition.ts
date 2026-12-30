@@ -62,6 +62,8 @@ import {
 import type { AgentSessionPorts } from '../agent/agent-application.js';
 import { createRuntimeAgentProduct } from '../agent/runtime-agent-product.js';
 import { withAdvisorAgentProduct } from './advisor-agent-product.js';
+import { repairAutomaticBunnyRootParameters } from './bunny-model-defaults.js';
+import { bunnyRootOwnsModelDefaults } from './bunny-root-participant.js';
 import {
   createApplicationFactPorts,
   createCommittedModelProviderSessionPort,
@@ -259,8 +261,28 @@ export function createProductionSessionComposition(
           );
       const frozenModel =
         binding?.definition.definitionVersion === 2 ? binding.definition.model : undefined;
+      let queueSession = session;
+      if (
+        !model &&
+        !frozenModel &&
+        session.sessionKind === 'conversation' &&
+        session.sessionType === 'root'
+      ) {
+        const stored = await executionSessionSystem.repositories.sessions.get(session.sessionId);
+        if (
+          stored &&
+          bunnyRootOwnsModelDefaults(stored) &&
+          stored.bunnyModelPlan?.automatic === true
+        ) {
+          queueSession = await repairAutomaticBunnyRootParameters(
+            executionSessionSystem.sessions.records,
+            config,
+            stored,
+          );
+        }
+      }
       try {
-        return freezeManagedQueueModel(config, session, model, frozenModel);
+        return freezeManagedQueueModel(config, queueSession, model, frozenModel);
       } catch (error) {
         if (error instanceof LocalModelProviderError)
           throw new QueueServiceError('model-invalid', error.message);
@@ -294,9 +316,10 @@ export function createProductionSessionComposition(
   const pinService = createRuntimePinService(input, sessionSystem);
   importedSessionPin.bind(pinService);
   input.compatibility.bindSessionPinReader((sessionId) => pinService.isSessionPinned(sessionId));
-  preparation.bindSessionModelRepair(
-    createSessionModelRepair(sessionSystem.sessions.records, input.logger),
-  );
+  preparation.bindSessionModelRepair({
+    ...createSessionModelRepair(sessionSystem.sessions.records, input.logger),
+    ownsModelDefaults: bunnyRootOwnsModelDefaults,
+  });
   preparation.bindTaskSessionBindings(sessionSystem.sessions.records);
   const modelProviderApplication = new ModelProviderApplication({
     publish: input.publishGlobalEvent,

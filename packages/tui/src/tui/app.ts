@@ -66,6 +66,11 @@ import {
   resolveTuiBunnyPort,
 } from './features/bunny/space.js';
 import { TuiBunnyLibraryFlow, createTuiBunnyLibraryCommand } from './features/bunny/library.js';
+import {
+  TuiBunnyModelFlow,
+  createTuiBunnyModelCommand,
+  resolveTuiBunnyModelPort,
+} from './features/bunny/model.js';
 import { resolveTuiBunnyContextResetPort } from './features/bunny/context-reset.js';
 
 export type { CreateTuiAppOptions, TuiApp, TuiStopOptions };
@@ -376,6 +381,24 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     isStopped: () => stopped,
     hasLiveRun,
   });
+  const bunnyModelPort =
+    defaultAgentName === BUNNY_TUI_AGENT_NAME
+      ? resolveTuiBunnyModelPort(options.runtime)
+      : undefined;
+  if (bunnyModelPort) {
+    const bunnyModelFlow = new TuiBunnyModelFlow({
+      runtime: bunnyModelPort,
+      currentSession: () => controller.snapshot().session,
+      append: appendLocalCell,
+      onModelStateChanged: async (sessionId) => {
+        featureFlow.clearPendingModelSelection();
+        await featureFlow.refreshSelectedModel(sessionId);
+        controller.refreshStatusMetricsNow();
+        updateChromeAndRequestRender();
+      },
+    });
+    commandContributions.push(createTuiBunnyModelCommand(bunnyModelFlow));
+  }
   const businessEventTracker = createTuiBusinessEventTracker({
     telemetry: options.businessTelemetry,
     controller,

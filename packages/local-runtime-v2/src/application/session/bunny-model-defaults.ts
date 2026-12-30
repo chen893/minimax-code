@@ -1,21 +1,37 @@
 import {
   getRuntimePresetKey,
+  isOfficialCatalogRoute,
   resolveModelAvailability,
+  resolveModelCallRoute,
   resolveModelReplacement,
+  type BunnyRemoteModelPreset,
   type BunnyRemotePolicy,
 } from '@mavis/config';
 import type { ConversationModelSelection } from '@mavis/conversation-contract';
+import { ThinkingLevel } from '@mavis/protocol';
 import {
   formatModelKey,
   modelConfigForRef,
+  modelRefForModel,
   normalizeModelThinkingEffortOptions,
   parseSourceQualifiedModelKey,
+  readRuntimeDefaultModelSelection,
+  readSelectedThinkingEffort,
   resolveLegacyMinimaxModel,
   resolveRequestedSessionModel,
+  resolveThinkingLevel,
+  sanitizeStoredModelParameters,
   type LocalRuntimeConfig,
 } from '../../service/model-system/index.js';
 import type { SessionRecord, SessionSystemOwner } from '../../service/session-system/index.js';
-import type { BunnyTaskModel } from '../../service/bunny/index.js';
+import type {
+  BunnyEffectiveCoordinatorModel,
+  BunnyModelAdvisory,
+  BunnyModelPreset,
+  BunnyModelPresetUnavailableTargets,
+  BunnyModelUnavailableReason,
+  BunnyTaskModel,
+} from '../../service/bunny/index.js';
 import type { PluginServiceLogger } from '../../service/plugin-system/index.js';
 
 /**
@@ -26,8 +42,32 @@ import type { PluginServiceLogger } from '../../service/plugin-system/index.js';
  */
 export type BunnyRemoteModelDefaults = Pick<
   BunnyRemotePolicy,
-  'defaultModel' | 'defaultTaskModel' | 'modelPresets' | 'defaultModelPresetId' | 'defaultModelPresetPending'
+  | 'defaultModel'
+  | 'defaultTaskModel'
+  | 'modelPresets'
+  | 'defaultModelPresetId'
+  | 'defaultModelPresetPending'
 >;
+
+/**
+ * Single built-in Bunny role pairing for confirmed official MiniMax routes.
+ * Routing binds the active official provider (`minimax` or `minimax_api`) at resolution time.
+ */
+export const BUILTIN_BUNNY_BALANCED_PRESET = {
+  id: 'balanced',
+  labels: {
+    en: 'Balanced',
+    'zh-Hans': '均衡',
+  },
+  coordinator: {
+    modelId: 'MiniMax-M4',
+    effort: 'medium',
+  },
+  task: {
+    modelId: 'MiniMax-M3.1-Flash',
+    effort: 'high',
+  },
+} as const;
 
 /** Which of the two remote defaults a resolution reads. */
 type BunnyRemoteModelTarget = 'main' | 'task';
@@ -49,7 +89,7 @@ type ModelChoice = ConversationModelSelection & {
 interface RemoteApplyContext {
   readonly config: LocalRuntimeConfig;
   readonly target: BunnyRemoteModelTarget;
-  readonly logger: PluginServiceLogger;
+  readonly logger?: PluginServiceLogger;
 }
 
 /** A usable Apollo default: the model it named, plus the overrides that survived validation. */
@@ -57,6 +97,12 @@ interface RemoteModelChoice {
   readonly base: ModelChoice;
   readonly effort?: string;
   readonly contextWindow?: number;
+}
+
+export interface EffectiveBunnyModelPolicy {
+  readonly source: 'remote' | 'builtin' | 'none';
+  readonly presets: readonly BunnyRemoteModelPreset[];
+  readonly defaultPresetId?: string;
 }
 
 function namesModel(selection: ConversationModelSelection): selection is ModelChoice {
@@ -72,11 +118,32 @@ function turnsThinkingOff(selection: ConversationModelSelection): boolean {
   );
 }
 
+/** Matches `session-model-selection.ts` / `freezeManagedQueueModel` managed-parameter execution. */
+function isManagedExecutionModel(config: LocalRuntimeConfig, providerId: string): boolean {
+  return providerId === 'minimax' && config.minimaxModelSource !== 'minimax_api_key';
+}
+
+/** Whether thinking is off for this model + variant on both managed and API-key routes. */
+export function isThinkingDisabledForSelection(
+  modelConfig: ReturnType<typeof modelConfigForRef>,
+  variant: string | undefined,
+): boolean {
+  if (!modelConfig) return false;
+  if (modelConfig.thinking_config?.mode === 'forced_off' || modelConfig.reasoning === false) {
+    return true;
+  }
+  return (
+    modelConfig.thinking_config?.mode === 'switchable' &&
+    resolveThinkingLevel(modelConfig, variant) === ThinkingLevel.OFF
+  );
+}
+
 /** The effort levels a model really offers, lowest to highest; `default` is not a level. */
 function effortLevels(config: LocalRuntimeConfig, selection: ModelChoice): string[] | undefined {
   const model = modelConfigForRef(config, selection.providerId, selection.modelId);
-  if (model?.parameterErrors?.effortOptions) return undefined;
-  return normalizeModelThinkingEffortOptions(model?.thinking?.effortOptions)?.filter(
+  if (!model || model.parameterErrors?.effortOptions) return undefined;
+  if (isThinkingDisabledForSelection(model, selection.variant)) return undefined;
+  return normalizeModelThinkingEffortOptions(model.thinking?.effortOptions)?.filter(
     (option) => option !== 'default',
   );
 }
@@ -134,7 +201,7 @@ function withRemoteEffort(
   if (selection.thinking?.effort?.trim() || turnsThinkingOff(selection)) return selection;
   const levels = effortLevels(config, selection);
   if (!levels?.includes(effort)) {
-    logger.warn(
+    logger?.warn(
       {
         event: 'bunny_remote_default_effort_unsupported',
         target,
@@ -147,7 +214,7 @@ function withRemoteEffort(
     );
     return withDefaultEffort(config, selection, end);
   }
-  logger.info(
+  logger?.info(
     {
       event: 'bunny_remote_default_effort_applied',
       target,
@@ -178,7 +245,7 @@ function withRemoteContextWindow(
   const model = modelConfigForRef(config, selection.providerId, selection.modelId);
   const declared = declaredContextWindows(model);
   if (!declared?.includes(contextWindow)) {
-    logger.warn(
+    logger?.warn(
       {
         event: 'bunny_remote_default_context_window_unsupported',
         target,
@@ -191,7 +258,7 @@ function withRemoteContextWindow(
     );
     return selection;
   }
-  logger.info(
+  logger?.info(
     {
       event: 'bunny_remote_default_context_window_applied',
       target,
@@ -206,23 +273,88 @@ function withRemoteContextWindow(
 
 /**
  * The model a session without a model of its own runs on, picked the way Turn preparation picks
- * it: a retired alias or model becomes its replacement, which keeps none of the old parameters.
+ * it: a retired alias or model becomes its replacement and stale parameters are dropped, while
+ * global thinking effort is intentionally omitted so Bunny's asymmetric low/high rule applies.
  */
-function runtimeDefaultModel(config: LocalRuntimeConfig): ModelChoice | undefined {
-  const configured = parseSourceQualifiedModelKey(config.defaultModel);
-  if (!configured) return undefined;
-  const identity = { providerId: configured.providerId, modelId: configured.modelId };
-  const legacy = resolveLegacyMinimaxModel(config, identity);
-  const current = legacy ?? identity;
-  const outcome = resolveModelReplacement({ config, ...current, preset: getRuntimePresetKey() });
-  if (outcome.kind === 'replaced') return { ...outcome.model };
-  if (legacy) return { ...legacy };
+export function runtimeDefaultModel(config: LocalRuntimeConfig): ModelChoice | undefined {
+  const resolved = readRuntimeDefaultModelSelection(config);
+  if (!resolved) return undefined;
   return {
-    ...identity,
-    ...(config.defaultModelVariant !== undefined ? { variant: config.defaultModelVariant } : {}),
-    ...(config.defaultModelContextWindow !== undefined
-      ? { contextLimit: config.defaultModelContextWindow }
-      : {}),
+    providerId: resolved.providerId,
+    modelId: resolved.modelId,
+    ...(resolved.variant !== undefined ? { variant: resolved.variant } : {}),
+    ...(resolved.contextLimit !== undefined ? { contextLimit: resolved.contextLimit } : {}),
+  };
+}
+
+/**
+ * Official MiniMax provider (`minimax` or `minimax_api`) confirmed directly from the raw
+ * `config.defaultModel` route before any replacement. Missing, malformed, BYOK, or configured
+ * providers never resolve as official here, preventing cross-route hijacking.
+ */
+export function resolveBuiltinOfficialProviderId(
+  config: LocalRuntimeConfig | undefined,
+): string | undefined {
+  if (!config) return undefined;
+  const rawDefault = parseSourceQualifiedModelKey(config.defaultModel);
+  if (!rawDefault) return undefined;
+  const route = resolveModelCallRoute(config, rawDefault.providerId);
+  return isOfficialCatalogRoute(route) ? rawDefault.providerId : undefined;
+}
+
+function buildBuiltinBalancedPreset(providerId: string): BunnyRemoteModelPreset {
+  return {
+    id: BUILTIN_BUNNY_BALANCED_PRESET.id,
+    labels: { ...BUILTIN_BUNNY_BALANCED_PRESET.labels },
+    coordinator: {
+      model: formatModelKey(providerId, BUILTIN_BUNNY_BALANCED_PRESET.coordinator.modelId),
+      effort: BUILTIN_BUNNY_BALANCED_PRESET.coordinator.effort,
+    },
+    task: {
+      model: formatModelKey(providerId, BUILTIN_BUNNY_BALANCED_PRESET.task.modelId),
+      effort: BUILTIN_BUNNY_BALANCED_PRESET.task.effort,
+    },
+  };
+}
+
+/**
+ * Resolves the effective preset list and default preset ID from host policy and built-in rules:
+ * - An explicit remote `modelPresets` array (including `[]`) replaces built-in presets completely.
+ * - When `remote?.modelPresets` is undefined and the raw default route is an official MiniMax
+ *   route, the built-in `balanced` preset is exposed; automatic selection applies only when
+ *   neither pending nor any remote scalar default (`defaultModel` / `defaultTaskModel`) is set.
+ * - Non-official / BYOK / missing default routes never receive built-in MiniMax presets.
+ */
+export function resolveEffectiveBunnyModelPolicy(
+  config: LocalRuntimeConfig | undefined,
+  remote: BunnyRemoteModelDefaults | undefined,
+): EffectiveBunnyModelPolicy {
+  if (remote?.modelPresets !== undefined) {
+    const defaultPresetId =
+      remote.defaultModelPresetPending === true
+        ? undefined
+        : remote.defaultModelPresetId &&
+            remote.modelPresets.some((preset) => preset.id === remote.defaultModelPresetId)
+          ? remote.defaultModelPresetId
+          : undefined;
+    return {
+      source: 'remote',
+      presets: remote.modelPresets,
+      ...(defaultPresetId ? { defaultPresetId } : {}),
+    };
+  }
+  const officialProviderId = resolveBuiltinOfficialProviderId(config);
+  if (!officialProviderId) {
+    return { source: 'none', presets: [] };
+  }
+  const canAutoSelectBuiltin =
+    remote?.defaultModelPresetPending !== true &&
+    remote?.defaultModel === undefined &&
+    remote?.defaultTaskModel === undefined;
+  return {
+    source: 'builtin',
+    presets: [buildBuiltinBalancedPreset(officialProviderId)],
+    ...(canAutoSelectBuiltin ? { defaultPresetId: BUILTIN_BUNNY_BALANCED_PRESET.id } : {}),
   };
 }
 
@@ -236,7 +368,7 @@ function catalogModel(config: LocalRuntimeConfig, providerId: string, modelId: s
   });
   const entry = modelConfigForRef(config, providerId, modelId);
   if (!availability.available) return { entry, reason: availability.code };
-  return { entry, reason: entry ? undefined : 'missing_model' };
+  return { entry, reason: entry ? undefined : ('missing_model' as const) };
 }
 
 /**
@@ -265,13 +397,13 @@ function remoteBaseModel(
   config: LocalRuntimeConfig,
   remote: BunnyRemoteModelDefaults | undefined,
   target: BunnyRemoteModelTarget,
-  logger: PluginServiceLogger,
+  logger?: PluginServiceLogger,
 ): RemoteModelChoice | undefined {
   const raw = target === 'main' ? remote?.defaultModel : remote?.defaultTaskModel;
   if (raw === undefined) return undefined;
   const parsed = parseSourceQualifiedModelKey(raw.model.trim());
   if (!parsed) {
-    logger.warn(
+    logger?.warn(
       { event: 'bunny_remote_default_model_invalid', target, value: raw.model },
       "Apollo's Bunny default model is not a provider/model reference; the built-in default applies",
     );
@@ -282,7 +414,7 @@ function remoteBaseModel(
   // The catalog entry is still required: the effort levels and context windows read below come
   // from it, and a model without one cannot be described even where the route would accept it.
   if (reason) {
-    logger.warn(
+    logger?.warn(
       {
         event: 'bunny_remote_default_model_unavailable',
         target,
@@ -294,7 +426,7 @@ function remoteBaseModel(
     );
     return undefined;
   }
-  logger.info(
+  logger?.info(
     { event: 'bunny_remote_default_model_applied', target, providerId, modelId },
     "Bunny's default model comes from Apollo",
   );
@@ -316,7 +448,7 @@ export function withBunnyTaskEffort(
   config: LocalRuntimeConfig,
   selection: ConversationModelSelection | undefined,
   remote: BunnyRemoteModelDefaults | undefined,
-  logger: PluginServiceLogger,
+  logger?: PluginServiceLogger,
 ): ConversationModelSelection | undefined {
   // A model Bunny named, or one the user saved, is never replaced by a remote default.
   if (selection)
@@ -338,6 +470,59 @@ export function withBunnyTaskEffort(
   );
 }
 
+/**
+ * Read-only companion to {@link withBunnyTaskEffort} that always returns a concrete model choice
+ * and its origin (`remote_default` vs `runtime_default`) when no saved task model applies.
+ */
+export function resolveFallbackBunnyTaskChoice(
+  config: LocalRuntimeConfig,
+  remote: BunnyRemoteModelDefaults | undefined,
+): { readonly choice: ModelChoice; readonly source: 'remote_default' | 'runtime_default' } | undefined {
+  const remoteChoice = remoteBaseModel(config, remote, 'task');
+  if (remoteChoice) {
+    const context: RemoteApplyContext = { config, target: 'task' };
+    return {
+      source: 'remote_default',
+      choice: withRemoteContextWindow(
+        context,
+        withRemoteEffort(context, remoteChoice.base, remoteChoice.effort, 'highest'),
+        remoteChoice.contextWindow,
+      ),
+    };
+  }
+  const fallback = runtimeDefaultModel(config);
+  if (!fallback) return undefined;
+  return {
+    source: 'runtime_default',
+    choice: withDefaultEffort(config, fallback, 'highest'),
+  };
+}
+
+function supportsRequestedEffort(
+  config: LocalRuntimeConfig,
+  entry: NonNullable<ReturnType<typeof modelConfigForRef>>,
+  model: ModelChoice,
+  effort: string,
+): boolean {
+  if (isThinkingDisabledForSelection(entry, model.variant)) return false;
+  if (!effortLevels(config, model)?.includes(effort)) return false;
+  const managed = isManagedExecutionModel(config, model.providerId);
+  try {
+    const resolved = modelRefForModel(model.providerId, model.modelId, entry, {
+      managed,
+      ...(model.variant !== undefined ? { variant: model.variant } : {}),
+      thinking: { effort },
+    });
+    if (resolved.thinking_level === ThinkingLevel.OFF) return false;
+    const actualEffort = managed
+      ? resolved.thinking_effort
+      : readSelectedThinkingEffort(resolved.capabilities as Record<string, unknown> | undefined);
+    return actualEffort === effort;
+  } catch {
+    return false;
+  }
+}
+
 function unavailableReason(
   config: LocalRuntimeConfig,
   model: {
@@ -346,10 +531,11 @@ function unavailableReason(
     effort?: string;
     contextLimit?: number;
   },
-) {
+): BunnyModelUnavailableReason | undefined {
   const { entry, reason } = catalogModel(config, model.providerId, model.modelId);
   if (reason || !entry) return reason ?? 'missing_model';
-  if (model.effort && !effortLevels(config, model)?.includes(model.effort))
+  if (entry.tool_call === false) return 'unsupported_tool_call';
+  if (model.effort && !supportsRequestedEffort(config, entry, model, model.effort))
     return 'unsupported_effort';
   if (model.contextLimit && !declaredContextWindows(entry)?.includes(model.contextLimit))
     return 'unsupported_context_window';
@@ -360,21 +546,28 @@ export function bunnyPresetViews(
   config: LocalRuntimeConfig | undefined,
   remote: BunnyRemoteModelDefaults | undefined,
   logger?: PluginServiceLogger,
-) {
-  return (remote?.modelPresets ?? []).map((preset) => {
+): BunnyModelPreset[] {
+  const effective = resolveEffectiveBunnyModelPolicy(config, remote);
+  return effective.presets.map((preset) => {
     function resolve(raw: typeof preset.task, target: 'coordinator' | 'task') {
       const parsed = parseSourceQualifiedModelKey(raw.model);
-      const model = {
+      const model: BunnyTaskModel = {
         providerId: parsed?.providerId ?? '',
         modelId: parsed?.modelId ?? raw.model,
-        effort: raw.effort,
-        contextLimit: raw.contextWindow,
+        ...(raw.effort !== undefined ? { effort: raw.effort } : {}),
+        ...(raw.contextWindow !== undefined ? { contextLimit: raw.contextWindow } : {}),
       };
-      const reason = config && parsed ? unavailableReason(config, model) : 'missing_model';
-      if (reason && preset.id === remote?.defaultModelPresetId)
+      let reason: BunnyModelUnavailableReason | undefined;
+      if (!config) reason = 'config_unavailable';
+      else if (!parsed) reason = 'invalid_model_ref';
+      else reason = unavailableReason(config, model);
+      if (reason && preset.id === effective.defaultPresetId)
         logger?.warn(
           {
-            event: 'bunny_remote_model_preset_unavailable',
+            event:
+              effective.source === 'remote'
+                ? 'bunny_remote_model_preset_unavailable'
+                : 'bunny_builtin_model_preset_unavailable',
             presetId: preset.id,
             target,
             model: raw.model,
@@ -382,24 +575,33 @@ export function bunnyPresetViews(
           },
           'Bunny default model preset is unavailable',
         );
-      return { model, available: !reason };
+      return { model, available: !reason, reason };
     }
     const coordinator = resolve(preset.coordinator, 'coordinator');
     const task = resolve(preset.task, 'task');
+    const available = coordinator.available && task.available;
+    // Coordinator failure takes precedence when both sides fail; `unavailableTargets` keeps both.
+    const reason = coordinator.reason ?? task.reason;
+    const targets: BunnyModelPresetUnavailableTargets | undefined =
+      coordinator.reason || task.reason
+        ? {
+            ...(coordinator.reason ? { coordinator: coordinator.reason } : {}),
+            ...(task.reason ? { task: task.reason } : {}),
+          }
+        : undefined;
     return {
       id: preset.id,
       labels: preset.labels,
       coordinator: coordinator.model,
       task: task.model,
-      available: coordinator.available && task.available,
+      available,
+      ...(reason ? { unavailableReason: reason } : {}),
+      ...(targets ? { unavailableTargets: targets } : {}),
     };
   });
 }
 
-export function bunnyPresetFields(
-  config: LocalRuntimeConfig,
-  preset: ReturnType<typeof bunnyPresetViews>[number],
-) {
+export function bunnyPresetFields(config: LocalRuntimeConfig, preset: BunnyModelPreset) {
   const { effort, ...model } = preset.coordinator;
   const selected = resolveRequestedSessionModel(
     config,
@@ -419,10 +621,18 @@ export function sessionMatchesBunnyPreset(
   root: SessionRecord,
   fields: ReturnType<typeof bunnyPresetFields>,
 ) {
+  if (
+    fields.effectiveModelThinking?.effort &&
+    (root.effectiveModelVariant === '' || root.effectiveModelVariant === 'none-thinking')
+  ) {
+    return false;
+  }
   return (
     root.effectiveModel === fields.effectiveModel &&
+    (root.effectiveModelVariant ?? null) === fields.effectiveModelVariant &&
     root.effectiveModelThinking?.effort === fields.effectiveModelThinking?.effort &&
     (root.effectiveModelContextWindow ?? null) === fields.effectiveModelContextWindow &&
+    (root.effectiveModelMaxOutputTokens ?? null) === fields.effectiveModelMaxOutputTokens &&
     root.bunnyModelPlan?.id === fields.bunnyModelPlan.id &&
     sameTaskModel(fields.bunnyModelPlan.task, root.bunnyModelPlan.task)
   );
@@ -446,11 +656,20 @@ export function modelSnapshot(session: SessionRecord) {
   };
 }
 
+/** Active-root model snapshot checked atomically before mutating a Bunny root session. */
+export function activeRootModelSnapshot(session: SessionRecord) {
+  return {
+    ...modelSnapshot(session),
+    sessionType: 'root' as const,
+    archived: false,
+  };
+}
+
 /** The selection Bunny's main conversation gets when it has no model of its own, if any. */
 function mainConversationDefault(
   config: LocalRuntimeConfig,
   remote: BunnyRemoteModelDefaults | undefined,
-  logger: PluginServiceLogger,
+  logger?: PluginServiceLogger,
 ) {
   const remoteChoice = remoteBaseModel(config, remote, 'main', logger);
   const fallback = remoteChoice?.base ?? runtimeDefaultModel(config);
@@ -473,31 +692,202 @@ function mainConversationDefault(
   return { ...resolved, providerId: resolved.providerId, modelId: resolved.modelId };
 }
 
+/**
+ * Pure read-only projection of what model the Bunny main conversation will run on next.
+ * Uses the same legacy/replacement and parameter sanitization rules as Turn preparation without
+ * writing to storage or triggering side effects.
+ */
+export function resolveBunnyEffectiveCoordinatorModel(input: {
+  readonly config: LocalRuntimeConfig | undefined;
+  readonly root: SessionRecord;
+  readonly remote: BunnyRemoteModelDefaults | undefined;
+  readonly matchedPresetId?: string;
+}): BunnyEffectiveCoordinatorModel | undefined {
+  const { config, root, remote, matchedPresetId } = input;
+  const sessionModel = parseSourceQualifiedModelKey(root.effectiveModel ?? undefined);
+  if (sessionModel) {
+    const baseSource = matchedPresetId ? ('preset' as const) : ('session' as const);
+    if (!config) {
+      return {
+        providerId: sessionModel.providerId,
+        modelId: sessionModel.modelId,
+        ...(root.effectiveModelVariant ? { variant: root.effectiveModelVariant } : {}),
+        ...(root.effectiveModelThinking?.effort
+          ? { effort: root.effectiveModelThinking.effort }
+          : {}),
+        ...(root.effectiveModelContextWindow != null
+          ? { contextLimit: root.effectiveModelContextWindow }
+          : {}),
+        source: baseSource,
+      };
+    }
+    const legacy = resolveLegacyMinimaxModel(config, sessionModel);
+    const candidate = legacy ?? sessionModel;
+    const outcome = resolveModelReplacement({
+      config,
+      providerId: candidate.providerId,
+      modelId: candidate.modelId,
+      preset: getRuntimePresetKey(),
+      fallbacks: [parseSourceQualifiedModelKey(config.defaultModel)],
+    });
+    if (outcome.kind === 'replaced') {
+      return {
+        providerId: outcome.model.providerId,
+        modelId: outcome.model.modelId,
+        source: baseSource,
+        replacedFrom: formatModelKey(sessionModel.providerId, sessionModel.modelId),
+      };
+    }
+    if (legacy) {
+      return {
+        providerId: legacy.providerId,
+        modelId: legacy.modelId,
+        source: baseSource,
+        ...(legacy.modelId !== sessionModel.modelId
+          ? { replacedFrom: formatModelKey(sessionModel.providerId, sessionModel.modelId) }
+          : {}),
+      };
+    }
+    const sanitized = sanitizeStoredModelParameters(
+      config,
+      sessionModel.providerId,
+      sessionModel.modelId,
+      {
+        variant: root.effectiveModelVariant ?? undefined,
+        thinking: root.effectiveModelThinking ?? undefined,
+        contextLimit: root.effectiveModelContextWindow ?? undefined,
+      },
+    );
+    const modelConfig = modelConfigForRef(config, sessionModel.providerId, sessionModel.modelId);
+    const thinkingDisabled = isThinkingDisabledForSelection(modelConfig, sanitized.variant);
+    return {
+      providerId: sessionModel.providerId,
+      modelId: sessionModel.modelId,
+      ...(sanitized.variant !== undefined ? { variant: sanitized.variant } : {}),
+      ...(!thinkingDisabled && sanitized.thinking?.effort
+        ? { effort: sanitized.thinking.effort }
+        : {}),
+      ...(sanitized.contextLimit !== undefined ? { contextLimit: sanitized.contextLimit } : {}),
+      source: baseSource,
+    };
+  }
+  if (!config) return undefined;
+  const remoteChoice = remoteBaseModel(config, remote, 'main');
+  if (remoteChoice) {
+    const context: RemoteApplyContext = { config, target: 'main' };
+    const chosen = withRemoteContextWindow(
+      context,
+      withRemoteEffort(context, remoteChoice.base, remoteChoice.effort, 'lowest'),
+      remoteChoice.contextWindow,
+    );
+    return {
+      providerId: chosen.providerId,
+      modelId: chosen.modelId,
+      ...(chosen.variant !== undefined ? { variant: chosen.variant } : {}),
+      ...(chosen.thinking?.effort ? { effort: chosen.thinking.effort } : {}),
+      ...(chosen.contextLimit !== undefined ? { contextLimit: chosen.contextLimit } : {}),
+      source: 'remote_default',
+    };
+  }
+  const fallback = runtimeDefaultModel(config);
+  if (!fallback) return undefined;
+  const chosen = withDefaultEffort(config, fallback, 'lowest');
+  return {
+    providerId: chosen.providerId,
+    modelId: chosen.modelId,
+    ...(chosen.variant !== undefined ? { variant: chosen.variant } : {}),
+    ...(chosen.thinking?.effort ? { effort: chosen.thinking.effort } : {}),
+    ...(chosen.contextLimit !== undefined ? { contextLimit: chosen.contextLimit } : {}),
+    source: 'runtime_default',
+  };
+}
+
+/**
+ * Flags the confirmed official-route inverted pairing (known Flash coordinator + known Flagship
+ * task model) as a read-only advisory. Never guesses on third-party models, same-tier pairings, or
+ * unconfirmed routes, and attaches `recommendedPresetId` only when the current candidate table
+ * actually contains an available corrective preset.
+ */
+export function detectBunnyInvertedModelPairing(input: {
+  readonly config: LocalRuntimeConfig | undefined;
+  readonly coordinator:
+    | { readonly providerId: string; readonly modelId: string }
+    | undefined;
+  readonly task: { readonly providerId: string; readonly modelId: string } | undefined;
+  readonly presets: readonly BunnyModelPreset[];
+}): BunnyModelAdvisory | undefined {
+  const { config, coordinator, task, presets } = input;
+  if (!config || !coordinator || !task) return undefined;
+  if (
+    !isOfficialCatalogRoute(resolveModelCallRoute(config, coordinator.providerId)) ||
+    !isOfficialCatalogRoute(resolveModelCallRoute(config, task.providerId))
+  ) {
+    return undefined;
+  }
+  const flagshipId = BUILTIN_BUNNY_BALANCED_PRESET.coordinator.modelId;
+  const flashId = BUILTIN_BUNNY_BALANCED_PRESET.task.modelId;
+  if (coordinator.modelId !== flashId || task.modelId !== flagshipId) return undefined;
+  const correctivePresets = presets.filter(
+    (preset) =>
+      preset.available &&
+      preset.coordinator.modelId === flagshipId &&
+      preset.task.modelId !== flagshipId,
+  );
+  const recommended =
+    correctivePresets.find((preset) => preset.id === BUILTIN_BUNNY_BALANCED_PRESET.id) ??
+    correctivePresets[0];
+  return {
+    code: 'inverted_coordinator_task_models',
+    coordinatorModel: formatModelKey(coordinator.providerId, coordinator.modelId),
+    taskModel: formatModelKey(task.providerId, task.modelId),
+    ...(recommended ? { recommendedPresetId: recommended.id } : {}),
+  };
+}
+
 function defaultPreset(
   config: LocalRuntimeConfig,
   remote: BunnyRemoteModelDefaults | undefined,
-  logger: PluginServiceLogger,
-) {
-  if (!remote?.defaultModelPresetId) return undefined;
-  return bunnyPresetViews(config, remote, logger).find(
-    (p) => p.id === remote.defaultModelPresetId && p.available,
-  );
-}
-
-function applyRecommendedPreset(
-  records: Pick<SessionSystemOwner['sessions']['records'], 'mutateSession'>,
   session: SessionRecord,
-  fields: ReturnType<typeof bunnyPresetFields>,
-) {
-  if (sessionMatchesBunnyPreset(session, fields)) return session;
-  return records.mutateSession(
-    session.sessionId,
-    {
-      ...fields,
-      bunnyModelPlan: { ...fields.bunnyModelPlan, automatic: true },
-    },
-    modelSnapshot(session),
+  logger?: PluginServiceLogger,
+): BunnyModelPreset | undefined {
+  const effective = resolveEffectiveBunnyModelPolicy(config, remote);
+  if (!effective.defaultPresetId) return undefined;
+  const preset = bunnyPresetViews(config, remote, logger).find(
+    (p) => p.id === effective.defaultPresetId && p.available,
   );
+  if (!preset) return undefined;
+  if (effective.source === 'builtin') {
+    const coordinatorKey = formatModelKey(preset.coordinator.providerId, preset.coordinator.modelId);
+    // Built-in defaults must not overwrite a root already bound to a different (e.g. remote)
+    // automatic preset, while still allowing a built-in balanced root to recover after a retired
+    // coordinator model was temporarily repaired away and later returned.
+    if (session.bunnyModelPlan?.id) {
+      if (session.bunnyModelPlan.id !== preset.id) return undefined;
+      if (!sameTaskModel(preset.task, session.bunnyModelPlan.task)) return undefined;
+      if (session.effectiveModel === coordinatorKey) {
+        const currentEffort = session.effectiveModelThinking?.effort?.trim();
+        const entry = modelConfigForRef(
+          config,
+          preset.coordinator.providerId,
+          preset.coordinator.modelId,
+        );
+        if (
+          currentEffort &&
+          entry &&
+          supportsRequestedEffort(config, entry, preset.coordinator, currentEffort)
+        ) {
+          return undefined;
+        }
+      }
+    }
+    // An existing automatic root must not silently rebind across providers when global defaultModel
+    // switches between e.g. `minimax` and `minimax_api`.
+    if (session.effectiveModel) {
+      const currentProvider = parseSourceQualifiedModelKey(session.effectiveModel)?.providerId;
+      if (currentProvider && currentProvider !== preset.coordinator.providerId) return undefined;
+    }
+  }
+  return preset;
 }
 
 /** Only new roots and roots explicitly marked as following the recommendation take a new default. */
@@ -515,6 +905,235 @@ function mainModelFields(selection: NonNullable<ReturnType<typeof mainConversati
   };
 }
 
+export interface BunnyMainModelPlanPatch {
+  readonly effectiveModel?: string;
+  readonly effectiveModelVariant?: string | null;
+  readonly effectiveModelThinking?: SessionRecord['effectiveModelThinking'];
+  readonly effectiveModelContextWindow?: number | null;
+  readonly effectiveModelMaxOutputTokens?: number | null;
+  readonly bunnyModelPlan: NonNullable<SessionRecord['bunnyModelPlan']>;
+}
+
+function sameThinkingSelection(
+  left: SessionRecord['effectiveModelThinking'],
+  right: SessionRecord['effectiveModelThinking'],
+): boolean {
+  if (!left && !right) return true;
+  if (!left || !right) return false;
+  return (
+    left.effort === right.effort &&
+    JSON.stringify(left.budgets ?? null) === JSON.stringify(right.budgets ?? null)
+  );
+}
+
+function canResolveManagedModelRef(
+  providerId: string,
+  modelId: string,
+  entry: NonNullable<ReturnType<typeof modelConfigForRef>>,
+  variant: string | null,
+  thinking: SessionRecord['effectiveModelThinking'],
+  contextWindow: number | null,
+): boolean {
+  try {
+    modelRefForModel(providerId, modelId, entry, {
+      managed: true,
+      ...(variant !== null ? { variant } : {}),
+      ...(thinking ? { thinking } : {}),
+      ...(contextWindow !== null ? { contextLimit: contextWindow } : {}),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensureValidManagedParameters(
+  providerId: string,
+  modelId: string,
+  entry: NonNullable<ReturnType<typeof modelConfigForRef>>,
+  variant: string | null,
+  thinking: SessionRecord['effectiveModelThinking'],
+  contextWindow: number | null,
+) {
+  if (canResolveManagedModelRef(providerId, modelId, entry, variant, thinking, contextWindow)) {
+    return { variant, thinking, contextWindow };
+  }
+  if (
+    variant !== null &&
+    canResolveManagedModelRef(providerId, modelId, entry, null, thinking, contextWindow)
+  ) {
+    return { variant: null, thinking, contextWindow };
+  }
+  if (
+    (variant !== null || thinking !== null) &&
+    canResolveManagedModelRef(providerId, modelId, entry, null, null, contextWindow)
+  ) {
+    return { variant: null, thinking: null, contextWindow };
+  }
+  return { variant: null, thinking: null, contextWindow: null };
+}
+
+/**
+ * When an automatically managed root's stored model parameters become invalid under an updated
+ * catalog (e.g. a model switches to `forced_off` or removes a previously pinned effort level),
+ * clear the invalid parameters and drop the stale preset ID while keeping `automatic: true` so
+ * message enqueue never fails and the root can automatically re-adopt a preset once valid again.
+ */
+function sanitizeAutomaticSessionPatch(
+  config: LocalRuntimeConfig,
+  session: SessionRecord,
+): BunnyMainModelPlanPatch | undefined {
+  const parsed = parseSourceQualifiedModelKey(session.effectiveModel ?? undefined);
+  if (!parsed) return undefined;
+  const entry = modelConfigForRef(config, parsed.providerId, parsed.modelId);
+  if (!entry) return undefined;
+  const sanitized = sanitizeStoredModelParameters(config, parsed.providerId, parsed.modelId, {
+    variant: session.effectiveModelVariant ?? undefined,
+    thinking: session.effectiveModelThinking ?? undefined,
+    contextLimit: session.effectiveModelContextWindow ?? undefined,
+  });
+  const thinkingDisabled = isThinkingDisabledForSelection(entry, sanitized.variant);
+  let nextVariant: string | null =
+    thinkingDisabled && sanitized.variant === 'thinking' ? null : (sanitized.variant ?? null);
+  let nextThinking: SessionRecord['effectiveModelThinking'] = thinkingDisabled
+    ? null
+    : (sanitized.thinking ?? null);
+  let nextContextWindow: number | null = sanitized.contextLimit ?? null;
+  if (isManagedExecutionModel(config, parsed.providerId)) {
+    const checked = ensureValidManagedParameters(
+      parsed.providerId,
+      parsed.modelId,
+      entry,
+      nextVariant,
+      nextThinking,
+      nextContextWindow,
+    );
+    nextVariant = checked.variant;
+    nextThinking = checked.thinking;
+    nextContextWindow = checked.contextWindow;
+  }
+  const currentVariant = session.effectiveModelVariant ?? null;
+  const currentThinking = session.effectiveModelThinking ?? null;
+  const currentContextWindow = session.effectiveModelContextWindow ?? null;
+  if (
+    nextVariant === currentVariant &&
+    sameThinkingSelection(nextThinking, currentThinking) &&
+    nextContextWindow === currentContextWindow
+  ) {
+    return undefined;
+  }
+  return {
+    effectiveModelVariant: nextVariant,
+    effectiveModelThinking: nextThinking,
+    effectiveModelContextWindow: nextContextWindow,
+    bunnyModelPlan: {
+      ...(session.bunnyModelPlan?.task !== undefined ? { task: session.bunnyModelPlan.task } : {}),
+      automatic: true,
+    },
+  };
+}
+
+/**
+ * Pure planner shared by write-time materialization (`withBunnyMainEffort`) and read-only preview
+ * (`previewBunnyRootSession`), guaranteeing that read-only views match the next real Turn/dispatch.
+ */
+export function planBunnyMainModelUpdate(
+  config: LocalRuntimeConfig | undefined,
+  session: SessionRecord,
+  context: {
+    readonly logger?: PluginServiceLogger;
+    readonly remote?: BunnyRemoteModelDefaults;
+    readonly suppressDefaultPreset?: boolean;
+  },
+): BunnyMainModelPlanPatch | undefined {
+  if (!config || !followsRecommendation(session)) return undefined;
+  const { logger, remote, suppressDefaultPreset } = context;
+  const preset =
+    suppressDefaultPreset || remote?.defaultModelPresetPending
+      ? undefined
+      : defaultPreset(config, remote, session, logger);
+  if (preset) {
+    const fields = bunnyPresetFields(config, preset);
+    if (session.bunnyModelPlan?.automatic === true && sessionMatchesBunnyPreset(session, fields)) {
+      return undefined;
+    }
+    return {
+      ...fields,
+      bunnyModelPlan: { ...fields.bunnyModelPlan, automatic: true },
+    };
+  }
+  if (session.effectiveModel) {
+    return sanitizeAutomaticSessionPatch(config, session);
+  }
+  const selection = mainConversationDefault(config, remote, logger);
+  if (!selection) return undefined;
+  return {
+    ...mainModelFields(selection),
+    bunnyModelPlan: { automatic: true },
+  };
+}
+
+function applyBunnyMainModelPatchToRecord(
+  session: SessionRecord,
+  patch: BunnyMainModelPlanPatch,
+): SessionRecord {
+  return {
+    ...session,
+    ...(patch.effectiveModel !== undefined ? { effectiveModel: patch.effectiveModel } : {}),
+    ...(patch.effectiveModelVariant !== undefined
+      ? { effectiveModelVariant: patch.effectiveModelVariant }
+      : {}),
+    ...(patch.effectiveModelThinking !== undefined
+      ? { effectiveModelThinking: patch.effectiveModelThinking }
+      : {}),
+    ...(patch.effectiveModelContextWindow !== undefined
+      ? { effectiveModelContextWindow: patch.effectiveModelContextWindow }
+      : {}),
+    ...(patch.effectiveModelMaxOutputTokens !== undefined
+      ? { effectiveModelMaxOutputTokens: patch.effectiveModelMaxOutputTokens }
+      : {}),
+    bunnyModelPlan: patch.bunnyModelPlan,
+  };
+}
+
+/**
+ * Pure read-only simulation of the next automatic Bunny root materialization without writing to
+ * storage or emitting logs.
+ */
+export function previewBunnyRootSession(
+  config: LocalRuntimeConfig | undefined,
+  session: SessionRecord,
+  context: {
+    readonly remote?: BunnyRemoteModelDefaults;
+    readonly suppressDefaultPreset?: boolean;
+  },
+): SessionRecord {
+  const patch = planBunnyMainModelUpdate(config, session, context);
+  return patch ? applyBunnyMainModelPatchToRecord(session, patch) : session;
+}
+
+/**
+ * Sanitizes stale catalog-invalid parameters on an automatically managed Bunny root when it is
+ * reached directly (for example, message enqueue in an already-open conversation after a live
+ * catalog reload turns the bound model `forced_off`) without triggering preset adoption.
+ */
+export async function repairAutomaticBunnyRootParameters(
+  records: Pick<SessionSystemOwner['sessions']['records'], 'mutateSession'>,
+  config: LocalRuntimeConfig | undefined,
+  session: SessionRecord,
+): Promise<SessionRecord> {
+  if (!config || !session.effectiveModel || session.bunnyModelPlan?.automatic !== true) {
+    return session;
+  }
+  const patch = sanitizeAutomaticSessionPatch(config, session);
+  if (!patch) return session;
+  try {
+    return await records.mutateSession(session.sessionId, patch, activeRootModelSnapshot(session));
+  } catch {
+    return applyBunnyMainModelPatchToRecord(session, patch);
+  }
+}
+
 export async function withBunnyMainEffort(
   records: Pick<SessionSystemOwner['sessions']['records'], 'mutateSession'>,
   config: LocalRuntimeConfig | undefined,
@@ -523,26 +1142,20 @@ export async function withBunnyMainEffort(
     readonly logger: PluginServiceLogger;
     /** The live Apollo default, absent when the owning product injects none. */
     readonly remote?: BunnyRemoteModelDefaults;
+    /**
+     * Suppresses automatic preset adoption (both remote and built-in) when this Root would inherit
+     * a user-saved or explicitly cleared `bunny.taskModel` setting, while preserving remote scalar
+     * coordinator defaults and manual preset views.
+     */
+    readonly suppressDefaultPreset?: boolean;
   },
 ): Promise<SessionRecord> {
   if (!config || !followsRecommendation(session)) return session;
-  const { logger, remote } = context;
+  const { logger } = context;
   try {
-    const preset = remote?.defaultModelPresetPending ? undefined : defaultPreset(config, remote, logger);
-    if (preset)
-      return await applyRecommendedPreset(records, session, bunnyPresetFields(config, preset));
-    const selection = session.effectiveModel
-      ? undefined
-      : mainConversationDefault(config, remote, logger);
-    if (!selection) return session;
-    return await records.mutateSession(
-      session.sessionId,
-      {
-        ...mainModelFields(selection),
-        ...(remote?.defaultModelPresetPending ? { bunnyModelPlan: { automatic: true } } : {}),
-      },
-      modelSnapshot(session),
-    );
+    const patch = planBunnyMainModelUpdate(config, session, context);
+    if (!patch) return session;
+    return await records.mutateSession(session.sessionId, patch, activeRootModelSnapshot(session));
   } catch (error) {
     logger.warn(
       {

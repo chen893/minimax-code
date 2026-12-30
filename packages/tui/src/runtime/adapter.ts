@@ -37,6 +37,7 @@ import type {
   TuiBunnyArtifactPage,
   TuiBunnyArtifactQuery,
   TuiBunnyAssignment,
+  TuiBunnyModelState,
   TuiBunnySpace,
   TuiBunnyViewState,
   TuiCompactionResult,
@@ -386,6 +387,12 @@ export class TuiRuntimeAdapter implements TuiRuntime {
   }
   listBunnyOpenAssignments(limit: number): Promise<readonly TuiBunnyAssignment[]> {
     return this.cliService.listBunnyOpenAssignments(BUNNY_TUI_AGENT_NAME, limit);
+  }
+  getBunnyModelState(): Promise<TuiBunnyModelState | undefined> {
+    return this.cliService.getBunnyModelState();
+  }
+  setBunnyModelPreset(sessionId: string, presetId: string): Promise<TuiBunnyModelState> {
+    return this.cliService.setBunnyModelPreset(sessionId, presetId);
   }
   async listDispatchedTaskSessions(query: TuiDispatchedTaskQuery): Promise<readonly TuiDispatchedTaskSession[]> {
     const tasks = await this.cliService.listDispatchedTaskSessions(query.assignerSessionIds, query.limit);

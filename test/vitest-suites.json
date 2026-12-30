@@ -313,8 +313,12 @@
       "packages/tui/test/unit/acp-model-catalog.test.ts",
       "packages/tui/test/unit/runtime-ptc-default.test.ts",
       "packages/tui/test/unit/tui-bunny-library.test.ts",
+      "packages/tui/test/unit/tui-bunny-model.test.ts",
       "packages/tui/test/unit/tui-bunny-space.test.ts",
       "packages/tui/test/unit/tui/controller/product/bunny-context-reset.test.ts",
+      "packages/config/test/bunny-config.test.ts",
+      "packages/local-runtime-v2/src/application/session/bunny-model-defaults.test.ts",
+      "packages/local-runtime-v2/test/integration/bunny-model-lifecycle.integration.test.ts",
       "packages/local-runtime-v2/test/integration/session-system-project-list-query.integration.test.ts"
     ],
     "status-contract": [

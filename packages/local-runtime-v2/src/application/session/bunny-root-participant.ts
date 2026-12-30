@@ -6,6 +6,7 @@ import type { GlobalEventPublisher } from '../events.js';
 import { publishModelUpdated } from './lifecycle-application.js';
 import type { RootMaterializationParticipant } from './root-application.js';
 import {
+  activeRootModelSnapshot,
   modelSnapshot,
   withBunnyMainEffort,
   type BunnyRemoteModelDefaults,
@@ -56,6 +57,11 @@ export function bunnyRootParticipant(input: {
   readonly logger: PluginServiceLogger;
   /** The live Apollo default, read per Root so a rollout change applies to the next one. */
   readonly remote: () => BunnyRemoteModelDefaults | undefined;
+  /**
+   * Whether `bunny_settings['bunny.taskModel']` has a stored row (object or explicit `null`).
+   * Suppresses automatic preset adoption only while this Root would actually inherit that row.
+   */
+  readonly hasSavedTaskModel?: () => boolean;
 }): RootMaterializationParticipant {
   return {
     apply: async ({ agentName, root, previousRoot }) => {
@@ -66,11 +72,14 @@ export function bunnyRootParticipant(input: {
         const fields = root.effectiveModel
           ? { bunnyModelPlan: { task: previousRoot.bunnyModelPlan.task } }
           : { ...modelSnapshot(previousRoot), bunnyModelPlan: previousRoot.bunnyModelPlan };
-        return input.records.mutateSession(root.sessionId, fields, modelSnapshot(root));
+        return input.records.mutateSession(root.sessionId, fields, activeRootModelSnapshot(root));
       }
+      const inheritsSavedTaskModel =
+        root.bunnyModelPlan?.task === undefined && input.hasSavedTaskModel?.() === true;
       const updated = await withBunnyMainEffort(input.records, input.modelConfig(), root, {
         logger: input.logger,
         remote: input.remote(),
+        suppressDefaultPreset: inheritsSavedTaskModel,
       });
       if (updated !== root) publishModelUpdated(input.publish, updated);
       return updated;

@@ -290,6 +290,11 @@ export class TuiFeatureFlow {
     }
   }
 
+  /** Drops a parked welcome effort when another Bunny-scoped selection replaces it. */
+  clearPendingModelSelection(): void {
+    this.pendingSessionModelSelection = undefined;
+  }
+
   private currentSessionId(): string | undefined {
     return this.options.controller.snapshot().session?.sessionId;
   }

@@ -280,7 +280,8 @@ cd ../my-pocket-pet && node serve.mjs
 
 - **工作状态账本与分段压缩**：在独立 SQLite 存储（`bunny-store`）中持久化事项空间、目标上下文与任务状态，并对早期对话做原地分段压缩。
 - **事项工作线（Spaces）与后台委派（Assignments）**：按事项组织多条并行工作流，将耗时编码与执行委派给后台任务会话，并通过只读辅助子代理（`explore`、`verifier`）独立核验产出。
-- **专属 TUI 交互命令**：使用 `/space [query | clear]` 查看或切换当前事项，`/library` 浏览所有交付文件并一键跳转至产出该文件的任务会话，`/tasks` 查看后台任务，`/new-bunny [message]` 在保留长期账本的前提下原地开启新对话片段。
+- **专属 TUI 交互命令**：使用 `/space [query | clear]` 查看或切换当前事项，`/library` 浏览所有交付文件并一键跳转至产出该文件的任务会话，`/bunny-model [preset-id]` 查看或切换 Bunny 主对话与后台任务的模型预设，`/tasks` 查看后台任务，`/new-bunny [message]` 在保留长期账本的前提下原地开启新对话片段。
+- **角色分离的模型预设与宿主边界**：在已确认的 MiniMax 官方路由（`minimax` Token Plan 或 `minimax_api` / MiniMax API Key）下，独立开源运行时内置 `balanced`（均衡）预设——当目录同时具备两款模型时，新根会话默认使用 `MiniMax-M4`（`medium`）负责主对话、`MiniMax-M3.1-Flash`（`high`）负责新建委派任务。BYOK/自定义默认路由沿用用户自身模型配置，不会跨路由切换；已有非自动来源的根会话与已保存的任务模型设置不会被静默改写（若检测到官方 Flash 主控 + M4 任务倒挂，运行时会给出只读提示，可通过 `/bunny-model balanced` 显式切换，仅影响后续主对话与新建任务）；闭源桌面端等宿主仍可通过远端策略下发预设或标量默认值覆盖内置基线。
 
 **如何体验 Bunny**：在公网正式发布包（`prod`）中，Bunny 目前默认受远端灰度策略门控（`--bunny` 命令行快捷参数也仅在内部发行包注册）。当你从本仓库构建源码运行，或在账号/环境允许且 `config.yaml` 已开启 `bunny.enabled: true` 时，可通过环境变量在交互式 TUI 中进入 Bunny 主对话：
 
