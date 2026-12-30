@@ -89,6 +89,7 @@ import {
   exportWorkingStateLedger,
   type WorkingStateService,
 } from '../../service/working-state/index.js';
+import { BUNNY_TASK_MODEL_KEY, readBunnySetting } from '../../infra/db/bunny-store.js';
 import { resolvePluginServiceLogger } from './plugin-service-logger.js';
 import type { PluginServiceLogger } from '../../service/plugin-system/index.js';
 import type { LocalRuntimeConfig } from '../../service/model-system/index.js';
@@ -174,9 +175,9 @@ interface Options {
   readonly eventBus: AssignmentOptions['events'] & { write(event: GlobalEvent): void };
   readonly logger?: PluginServiceLogger;
   /**
-   * The live Apollo `agent_config.bunny` model defaults injected by the owning product. Read only
-   * where the user has never chosen a model; absent (TUI, CLI) leaves the built-in defaults in
-   * place, exactly as a build without this feature behaves.
+   * The live Apollo `agent_config.bunny` model defaults injected by the owning product. Overrides
+   * the built-in Bunny preset/default rules when provided; absent (TUI, CLI) falls back to the
+   * built-in official-route balanced preset or runtime default.
    */
   readonly getBunnyModelDefaults?: () => BunnyRemoteModelDefaults | undefined;
   /** False for a quarantined clone; startup orphan sweeps then keep every Bunny row. */
@@ -964,9 +965,22 @@ function composeBunnyService(
         const root = await roots.getRootSessionByAgent(BUNNY_AGENT_NAME);
         return sessionSystem.sessions.records.requireSession(root.sessionId);
       },
+      peekRoot: async () => {
+        const active = await sessionSystem.repositories.sessions.list({
+          agentName: BUNNY_AGENT_NAME,
+          runtime: 'pi-agent',
+          sessionType: 'root',
+          includeSessionKinds: ['conversation'],
+          archived: false,
+          includeHidden: true,
+        });
+        return [...active].sort((left, right) => right.updatedAtMs - left.updatedAtMs)[0];
+      },
+      readSavedTaskModel: () => readBunnySetting(options.bunnyDb, BUNNY_TASK_MODEL_KEY),
       records: sessionSystem.sessions.records,
       validate: taskModelCheck.validateTaskModel,
       publish,
+      logger,
     }),
     withMemoryLock: options.withMemoryLock,
     resetData: composeBunnyResetData(options, sessionSystem, owners),
@@ -995,19 +1009,8 @@ export function composeBunnyOwners(
       modelConfig: () => owners.modelConfig?.(),
       logger,
       publish,
-      remote: () => {
-        const remote = remoteModelDefaults();
-        if (
-          (remote?.defaultModelPresetId || remote?.defaultModelPresetPending) &&
-          hasSavedBunnyTaskModel(options.bunnyDb)
-        )
-          return {
-            ...remote,
-            defaultModelPresetId: undefined,
-            defaultModelPresetPending: undefined,
-          };
-        return remote;
-      },
+      remote: remoteModelDefaults,
+      hasSavedTaskModel: () => hasSavedBunnyTaskModel(options.bunnyDb),
     }),
   );
   const bunny = composeBunnyService(options, sessionSystem, owners, publish);

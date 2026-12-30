@@ -485,7 +485,7 @@ export interface SessionModelRecordMutator<TSession = unknown> {
     > &
       Partial<
         Pick<SessionModelFields, 'effectiveModelContextWindow' | 'effectiveModelMaxOutputTokens'>
-      >,
+      > & { readonly preserveBunnyModelPlan?: boolean },
     expectedModel?: SessionModelSnapshot,
   ): Promise<TSession>;
 }
@@ -514,6 +514,7 @@ export function createSessionModelRepair<TSession>(
             effectiveModelThinking: input.effectiveModelThinking,
             effectiveModelContextWindow: null,
             effectiveModelMaxOutputTokens: null,
+            preserveBunnyModelPlan: true,
           },
           ...(input.expectedModel ? [input.expectedModel] : []),
         );

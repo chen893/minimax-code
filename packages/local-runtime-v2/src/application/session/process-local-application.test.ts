@@ -440,6 +440,7 @@ describe("ModelProviderApplication stale parameter recovery (#653)", () => {
       effectiveModelThinking: null,
       effectiveModelContextWindow: null,
       effectiveModelMaxOutputTokens: null,
+      preserveBunnyModelPlan: true,
     });
   });
 });

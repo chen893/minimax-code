@@ -174,7 +174,10 @@ export function parseBunnyRemotePolicy(
     defaultTaskModel?: BunnyRemoteModelDefault;
   } = {};
 
-  if (record.defaultModelPresetPending === true) policy.defaultModelPresetPending = true;
+  const pending = record.default_model_preset_pending ?? record.defaultModelPresetPending;
+  if (pending === true) policy.defaultModelPresetPending = true;
+  else if (pending !== undefined && typeof pending !== 'boolean')
+    warn('default_model_preset_pending is not a boolean; ignoring it');
 
   const forceDisabled = record.force_disabled ?? record.forceDisabled;
   if (typeof forceDisabled === 'boolean') policy.forceDisabled = forceDisabled;
@@ -267,6 +270,8 @@ export function parseBunnyRemotePolicy(
     const id = record.default_model_preset_id ?? record.defaultModelPresetId;
     if (typeof id === 'string' && policy.modelPresets.some((p) => p.id === id))
       policy.defaultModelPresetId = id;
+  } else if (presets !== undefined && presets !== null) {
+    warn('model_presets must be an array; ignoring it');
   }
   return policy;
 }

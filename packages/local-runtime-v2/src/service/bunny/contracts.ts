@@ -1,3 +1,4 @@
+import type { ModelAvailabilityErrorCode } from '@mavis/config';
 import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 
 import type { SessionBunnyTaskModel } from '../session-system/index.js';
@@ -40,6 +41,70 @@ export interface BunnyViewState {
   readonly spaceId?: string;
   readonly reportedAtMs: number;
 }
+export type BunnyModelUnavailableReason =
+  | ModelAvailabilityErrorCode
+  | 'config_unavailable'
+  | 'invalid_model_ref'
+  | 'missing_model'
+  | 'unsupported_tool_call'
+  | 'unsupported_effort'
+  | 'unsupported_context_window';
+
+export interface BunnyModelPresetUnavailableTargets {
+  readonly coordinator?: BunnyModelUnavailableReason;
+  readonly task?: BunnyModelUnavailableReason;
+}
+
+export interface BunnyModelPreset {
+  readonly id: string;
+  readonly labels: Record<string, string>;
+  readonly coordinator: BunnyTaskModel;
+  readonly task: BunnyTaskModel;
+  readonly available: boolean;
+  readonly unavailableReason?: BunnyModelUnavailableReason;
+  readonly unavailableTargets?: BunnyModelPresetUnavailableTargets;
+}
+
+export type BunnyCoordinatorModelSource =
+  | 'preset'
+  | 'session'
+  | 'remote_default'
+  | 'runtime_default';
+
+export type BunnyTaskModelSource =
+  | 'preset'
+  | 'session_plan'
+  | 'saved_setting'
+  | 'remote_default'
+  | 'runtime_default';
+
+export interface BunnyEffectiveCoordinatorModel {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+  readonly effort?: string;
+  readonly contextLimit?: number;
+  readonly source: BunnyCoordinatorModelSource;
+  readonly replacedFrom?: string;
+}
+
+export interface BunnyEffectiveTaskModel {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+  readonly effort?: string;
+  readonly contextLimit?: number;
+  readonly source: BunnyTaskModelSource;
+  readonly replacedFrom?: string;
+}
+
+export interface BunnyModelAdvisory {
+  readonly code: 'inverted_coordinator_task_models';
+  readonly coordinatorModel: string;
+  readonly taskModel: string;
+  readonly recommendedPresetId?: string;
+}
+
 export interface BunnyState {
   readonly initializedAtMs?: number;
   readonly agentName: string;
@@ -52,7 +117,22 @@ export interface BunnyState {
   readonly modelPresets?: BunnyModelPreset[];
   readonly modelPresetId?: string;
   readonly taskModel?: BunnyTaskModel;
+  readonly effectiveCoordinatorModel?: BunnyEffectiveCoordinatorModel;
+  readonly effectiveTaskModel?: BunnyEffectiveTaskModel;
+  readonly modelAdvisory?: BunnyModelAdvisory;
 }
+
+export type BunnyModelPlanView = Pick<
+  BunnyState,
+  | 'modelPresets'
+  | 'modelPresetId'
+  | 'taskModel'
+  | 'effectiveCoordinatorModel'
+  | 'effectiveTaskModel'
+  | 'modelAdvisory'
+>;
+
+export type BunnyModelStateSnapshot = Pick<BunnyState, 'mainSessionId'> & BunnyModelPlanView;
 
 /**
  * Bunny-level data another owner keeps in the Bunny store (spec 2.3): the working-state
@@ -67,19 +147,11 @@ export interface BunnyResetDataOwner {
   clear(tx: import('../../infra/db/bunny-store.js').BunnyTx): void;
 }
 
-interface BunnyModelPreset {
-  id: string;
-  labels: Record<string, string>;
-  coordinator: BunnyTaskModel;
-  task: BunnyTaskModel;
-  available: boolean;
-}
-
 export interface BunnyOptions {
   readonly modelPlans?: {
-    view(
-      sessionId: string,
-    ): Promise<Pick<BunnyState, 'modelPresets' | 'modelPresetId' | 'taskModel'>>;
+    view(sessionId: string): Promise<BunnyModelPlanView>;
+    /** Read-only model snapshot for the active root without running ensure or materialization. */
+    peekModelState?(): Promise<BunnyModelStateSnapshot | undefined>;
     activeTask(): Promise<{ task: BunnyTaskModel | null } | undefined>;
     changeTask(model?: BunnyTaskModel): Promise<boolean>;
     apply(sessionId: string, presetId: string): Promise<void>;

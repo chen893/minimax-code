@@ -1914,6 +1914,11 @@ async function assertRuntimeServicesComposition() {
     mocked.sessionSystem.sessions.records,
     noopLogger,
   );
+  expect(mocked.agentPreparation.bindSessionModelRepair).toHaveBeenCalledWith(
+    expect.objectContaining({
+      ownsModelDefaults: expect.any(Function),
+    }),
+  );
   expect(mocked.cronOptions).toEqual({
     db,
     scheduler,

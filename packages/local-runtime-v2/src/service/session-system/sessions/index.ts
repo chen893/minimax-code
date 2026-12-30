@@ -14,6 +14,7 @@ export {
   SESSION_STATUSES,
   SESSION_TYPES,
   SESSION_VISIBILITIES,
+  SessionModelConflictError,
   SessionRootSwapError,
   SessionUniqueViolation,
 } from './repo/contract.js';

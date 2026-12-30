@@ -112,6 +112,69 @@ export interface CliBunnyAssignment {
   readonly spaceId?: string;
 }
 
+export type CliBunnyModelUnavailableReason =
+  | 'MODEL_NOT_AVAILABLE_FOR_ROUTE'
+  | 'DEFAULT_MODEL_NOT_AVAILABLE_FOR_ROUTE'
+  | 'config_unavailable'
+  | 'invalid_model_ref'
+  | 'missing_model'
+  | 'unsupported_tool_call'
+  | 'unsupported_effort'
+  | 'unsupported_context_window';
+
+export interface CliBunnyModelRef {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+  readonly effort?: string;
+  readonly contextLimit?: number;
+}
+
+export interface CliBunnyModelPreset {
+  readonly id: string;
+  readonly labels: Record<string, string>;
+  readonly coordinator: CliBunnyModelRef;
+  readonly task: CliBunnyModelRef;
+  readonly available: boolean;
+  readonly unavailableReason?: CliBunnyModelUnavailableReason;
+  readonly unavailableTargets?: {
+    readonly coordinator?: CliBunnyModelUnavailableReason;
+    readonly task?: CliBunnyModelUnavailableReason;
+  };
+}
+
+export interface CliBunnyEffectiveCoordinatorModel extends CliBunnyModelRef {
+  readonly source: 'preset' | 'session' | 'remote_default' | 'runtime_default';
+  readonly replacedFrom?: string;
+}
+
+export interface CliBunnyEffectiveTaskModel extends CliBunnyModelRef {
+  readonly source:
+    | 'preset'
+    | 'session_plan'
+    | 'saved_setting'
+    | 'remote_default'
+    | 'runtime_default';
+  readonly replacedFrom?: string;
+}
+
+export interface CliBunnyModelAdvisory {
+  readonly code: 'inverted_coordinator_task_models';
+  readonly coordinatorModel: string;
+  readonly taskModel: string;
+  readonly recommendedPresetId?: string;
+}
+
+export interface CliBunnyModelState {
+  readonly mainSessionId: string;
+  readonly modelPresets: readonly CliBunnyModelPreset[];
+  readonly modelPresetId?: string;
+  readonly taskModel?: CliBunnyModelRef;
+  readonly effectiveCoordinatorModel?: CliBunnyEffectiveCoordinatorModel;
+  readonly effectiveTaskModel?: CliBunnyEffectiveTaskModel;
+  readonly modelAdvisory?: CliBunnyModelAdvisory;
+}
+
 /** Tasks linked by the authoritative assignment graph, including parentless Sessions. */
 export interface CliDispatchedTaskSession {
   readonly assignmentCompletionState?: 'completed' | 'failed' | 'stopped';

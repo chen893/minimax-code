@@ -7,6 +7,7 @@ import {
   BunnyTaskModelInvalidError,
   isBunnyPermissionMode,
   type BunnyBackup,
+  type BunnyModelStateSnapshot,
   type BunnyOptions,
   type BunnyPermissionMode,
   type BunnyState,
@@ -113,6 +114,11 @@ export class BunnyService {
       await this.options.modelPlans.apply(sessionId, presetId);
       return { bunny: await this.state(sessionId) };
     });
+  }
+
+  /** Read-only model snapshot for the active Bunny root without triggering ensure or writes. */
+  async readModelState(): Promise<BunnyModelStateSnapshot | undefined> {
+    return this.options.modelPlans?.peekModelState?.();
   }
 
   /** Read on every permission check, so a change applies to the next tool call. */
@@ -245,6 +251,11 @@ export class BunnyService {
   }
 
   private async state(mainSessionId: string): Promise<BunnyState> {
+    const planView = await this.options.modelPlans?.view(mainSessionId);
+    const taskModel =
+      planView && Object.hasOwn(planView, 'taskModel')
+        ? planView.taskModel
+        : await this.taskModel();
     return {
       agentName: BUNNY_AGENT_NAME,
       mainSessionId,
@@ -252,8 +263,8 @@ export class BunnyService {
       mainMemoryPath: BUNNY_MAIN_MEMORY_PATH,
       templateVersion: BUNNY_TEMPLATE_VERSION,
       permissionMode: await this.permissionMode(),
-      taskModel: await this.taskModel(),
-      ...(await this.options.modelPlans?.view(mainSessionId)),
+      ...(planView ?? {}),
+      ...(taskModel !== undefined ? { taskModel } : {}),
       initializedAtMs: await this.initializedAtMs(),
     };
   }
